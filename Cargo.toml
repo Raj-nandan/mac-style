@@ -2,6 +2,8 @@
 name = "mac-style"
 version = "0.1.0"
 edition = "2021"
+license = "MIT"
+repository = "https://github.com/Raj-nandan/mac-style"
 description = "Lightweight pure-Rust Windows desktop notch, eye tracker, and future dock/widgets"
 
 [dependencies.windows]
