@@ -67,7 +67,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_TOOLWINDOW,
 };
 
-const ICON_PX: u32 = 128;
+pub(crate) const ICON_PX: u32 = 128;
 const REFRESH_INTERVAL: Duration = Duration::from_millis(250);
 const PINS_SCHEMA_HEADER: &str = "# dock-pins-v2";
 const MAX_CACHE_ENTRIES: usize = 64;
@@ -515,21 +515,36 @@ impl DockApps {
             if is_minimized {
                 return DockActivateOutcome::RestoreWindow(target);
             }
-            unsafe {
-                let _ = SetForegroundWindow(target);
+            let focused = unsafe { SetForegroundWindow(target).as_bool() };
+            if !focused {
+                self.relaunch_item(item);
             }
             return DockActivateOutcome::None;
         }
 
-        if let Some(target) = &item.shell_target {
-            launch_target(target);
-            return DockActivateOutcome::Launched;
-        }
-        if let Some(path) = &item.exe_path {
-            launch_path(path);
+        if self.relaunch_item(item) {
             return DockActivateOutcome::Launched;
         }
         DockActivateOutcome::None
+    }
+
+    pub fn fallback_reopen_for_hwnd(&self, hwnd: HWND) -> bool {
+        if let Some(item) = self.items.iter().find(|i| i.hwnds.contains(&hwnd)) {
+            return self.relaunch_item(item);
+        }
+        false
+    }
+
+    fn relaunch_item(&self, item: &DockAppItem) -> bool {
+        if let Some(target) = &item.shell_target {
+            launch_target(target);
+            return true;
+        }
+        if let Some(path) = &item.exe_path {
+            launch_path(path);
+            return true;
+        }
+        false
     }
 
     pub fn accept_drop(&mut self, hdrop: HDROP, now: Instant) -> usize {
@@ -969,6 +984,23 @@ fn extract_icon_for_request(wic: Option<&IWICImagingFactory>, req: &IconRequest)
                 Err(e) => errors.push(format!("override_png({}): {e}", override_path.display())),
             }
         }
+    }
+
+    // 1.5. Original procedural Mac-inspired squircle icon for built-in Windows apps.
+    if let Some(pixels) = crate::dock::mac_icons::render_builtin_app_icon_128(
+        req.exe_path.as_deref(),
+        req.aumid.as_deref(),
+    ) {
+        return IconResult {
+            key: req.key.clone(),
+            pixels: Some(Arc::new(pixels)),
+            source: "mac_procedural",
+            error: None,
+            diag_line: format!(
+                "[icon] pid={} title={:?} exe={} aumid={} src=mac_procedural",
+                req.pid, req.title, exe_str, aumid_str
+            ),
+        };
     }
 
     // 2. IShellItemImageFactory::GetImage (128x128, SIIGBF_ICONONLY) on shell:AppsFolder\<AUMID> or exe path.

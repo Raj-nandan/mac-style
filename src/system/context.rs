@@ -1,23 +1,27 @@
+use std::ffi::c_void;
 use std::mem::size_of;
 use std::time::{Duration, Instant};
 
 use windows::core::PWSTR;
-use windows::Win32::Foundation::{CloseHandle, HWND, RECT};
+use windows::Win32::Foundation::{BOOL, CloseHandle, HWND, LPARAM, POINT, RECT};
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, HMONITOR, MONITORINFO,
+    MONITOR_DEFAULTTOPRIMARY, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL,
 };
 use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::System::Threading::{
-    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+    GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClassNameW, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, IsIconic,
-    IsWindowVisible,
+    EnumWindows, GetClassNameW, GetForegroundWindow, GetWindowLongW, GetWindowRect,
+    GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed, GWL_EXSTYLE, GWL_STYLE,
+    WS_CAPTION, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 
-const POLL_INTERVAL: Duration = Duration::from_millis(400);
+const POLL_INTERVAL: Duration = Duration::from_millis(200);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkMode {
@@ -36,6 +40,7 @@ pub struct ContextSnapshot {
     /// True when input occurred recently without requiring mouse pointer motion.
     pub recent_input: bool,
     pub fullscreen_covering_monitor: bool,
+    pub has_visible_app_window: bool,
 }
 
 impl Default for ContextSnapshot {
@@ -45,6 +50,7 @@ impl Default for ContextSnapshot {
             input_idle_ms: 0,
             recent_input: false,
             fullscreen_covering_monitor: false,
+            has_visible_app_window: false,
         }
     }
 }
@@ -79,12 +85,14 @@ impl ContextDetector {
         self.last_poll_at = now;
         let input_idle_ms = query_input_idle_ms();
         let (work_mode, fullscreen_covering_monitor) = query_foreground_state(self.own_hwnd);
+        let has_visible_app_window = detect_visible_app_on_primary_monitor();
 
         self.cached = ContextSnapshot {
             work_mode,
             input_idle_ms,
             recent_input: input_idle_ms < 2_200,
             fullscreen_covering_monitor,
+            has_visible_app_window,
         };
     }
 }
@@ -143,6 +151,13 @@ unsafe fn is_desktop_shell_window(hwnd: HWND) -> bool {
 }
 
 unsafe fn is_fullscreen_on_monitor(hwnd: HWND) -> bool {
+    // A normal maximized app (Chrome, Explorer, VS Code) reaches full monitor height once
+    // taskbar space is released, but still retains a standard caption + zoomed frame.
+    let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+    if IsZoomed(hwnd).as_bool() && (style & WS_CAPTION.0) == WS_CAPTION.0 {
+        return false;
+    }
+
     let mut win_rc = RECT::default();
     if GetWindowRect(hwnd, &mut win_rc).is_err() {
         return false;
@@ -158,11 +173,114 @@ unsafe fn is_fullscreen_on_monitor(hwnd: HWND) -> bool {
     }
     let mon = info.rcMonitor;
 
-    // Only treat as fullscreen if the foreground window covers the primary/target monitor.
+    // Only treat as exclusive fullscreen if non-maximized / captionless window covers the monitor.
     win_rc.left <= mon.left
         && win_rc.top <= mon.top
         && win_rc.right >= mon.right
         && win_rc.bottom >= mon.bottom
+}
+
+fn detect_visible_app_on_primary_monitor() -> bool {
+    struct AppSearch {
+        self_pid: u32,
+        fg_hwnd: HWND,
+        primary_mon: HMONITOR,
+        found_app: bool,
+    }
+
+    unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let state = &mut *(lparam.0 as *mut AppSearch);
+        if hwnd.0.is_null() {
+            return true.into();
+        }
+        if is_desktop_shell_window(hwnd) {
+            if hwnd == state.fg_hwnd {
+                return false.into();
+            }
+            return true.into();
+        }
+        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            return true.into();
+        }
+
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 || pid == state.self_pid {
+            return true.into();
+        }
+
+        let mut cloaked = 0u32;
+        if DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut u32 as *mut c_void,
+            size_of::<u32>() as u32,
+        )
+        .is_ok()
+            && cloaked != 0
+        {
+            return true.into();
+        }
+
+        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+        let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        if (ex_style & WS_EX_TOOLWINDOW.0) != 0 && (ex_style & WS_EX_APPWINDOW.0) == 0 {
+            return true.into();
+        }
+        if (ex_style & WS_EX_NOACTIVATE.0) != 0 && (ex_style & WS_EX_APPWINDOW.0) == 0 {
+            return true.into();
+        }
+        if (style & WS_CAPTION.0) == 0 && (ex_style & WS_EX_APPWINDOW.0) == 0 {
+            return true.into();
+        }
+
+        let mut class_buf = [0u16; 64];
+        let clen = GetClassNameW(hwnd, &mut class_buf);
+        if clen > 0 {
+            let cname = String::from_utf16_lossy(&class_buf[..clen as usize]);
+            if matches!(
+                cname.as_str(),
+                "Windows.UI.Core.CoreWindow" | "ForegroundStaging" | "NotifyIconOverflowWindow"
+            ) {
+                return true.into();
+            }
+        }
+
+        let mut rc = RECT::default();
+        let hr = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            &mut rc as *mut RECT as *mut c_void,
+            size_of::<RECT>() as u32,
+        );
+        if hr.is_err() && GetWindowRect(hwnd, &mut rc).is_err() {
+            return true.into();
+        }
+        if (rc.right - rc.left) < 80 || (rc.bottom - rc.top) < 60 || rc.left <= -30_000 {
+            return true.into();
+        }
+
+        if MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL) != state.primary_mon {
+            return true.into();
+        }
+
+        state.found_app = true;
+        false.into()
+    }
+
+    unsafe {
+        let mut search = AppSearch {
+            self_pid: GetCurrentProcessId(),
+            fg_hwnd: GetForegroundWindow(),
+            primary_mon: MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY),
+            found_app: false,
+        };
+        let _ = EnumWindows(
+            Some(enum_cb),
+            LPARAM(&mut search as *mut AppSearch as isize),
+        );
+        search.found_app
+    }
 }
 
 unsafe fn query_process_exe_basename(hwnd: HWND) -> Option<String> {

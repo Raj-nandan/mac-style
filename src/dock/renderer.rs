@@ -35,8 +35,9 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{UpdateLayeredWindow, ULW_ALPHA};
 
-use crate::dock::apps::DockIconPixels;
+use crate::dock::apps::{DockIconPixels, ICON_PX};
 use crate::dock::layout::{DockAction, DockLayout, DockSlot};
+use crate::dock::mac_icons::{render_utility_icon_128, MacUtilityIcon};
 
 pub(crate) struct DibSurface {
     pub(crate) mem_dc: HDC,
@@ -121,6 +122,7 @@ pub struct DockRenderer {
     tooltip_bg_brush: ID2D1SolidColorBrush,
     surface: Option<DibSurface>,
     icon_bitmaps: HashMap<u64, ID2D1Bitmap>,
+    utility_bitmaps: HashMap<u8, ID2D1Bitmap>,
 }
 
 impl DockRenderer {
@@ -172,6 +174,7 @@ impl DockRenderer {
                 rt,
                 surface: None,
                 icon_bitmaps: HashMap::new(),
+                utility_bitmaps: HashMap::new(),
             })
         }
     }
@@ -200,6 +203,7 @@ impl DockRenderer {
         let scale = (dpi as f32 / 96.0).max(1.0);
 
         unsafe {
+            self.ensure_utility_bitmaps();
             let mut active_ids: Vec<u64> = Vec::with_capacity(layout.slots.len());
             for slot in &layout.slots {
                 if let Some(icon) = &slot.app_icon {
@@ -322,10 +326,7 @@ impl DockRenderer {
         Ok(())
     }
 
-    unsafe fn ensure_icon_bitmap(&mut self, icon: &DockIconPixels) {
-        if self.icon_bitmaps.contains_key(&icon.id) {
-            return;
-        }
+    unsafe fn create_pbgra_bitmap(&self, width: u32, height: u32, pbgra: &[u8]) -> Option<ID2D1Bitmap> {
         let props = D2D1_BITMAP_PROPERTIES {
             pixelFormat: D2D1_PIXEL_FORMAT {
                 format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -334,16 +335,60 @@ impl DockRenderer {
             dpiX: 96.0,
             dpiY: 96.0,
         };
-        if let Ok(bmp) = self.rt.CreateBitmap(
-            D2D_SIZE_U {
-                width: icon.width,
-                height: icon.height,
-            },
-            Some(icon.bgra_premultiplied.as_ptr() as *const c_void),
-            icon.width * 4,
-            &props,
-        ) {
+        self.rt
+            .CreateBitmap(
+                D2D_SIZE_U { width, height },
+                Some(pbgra.as_ptr() as *const c_void),
+                width * 4,
+                &props,
+            )
+            .ok()
+    }
+
+    unsafe fn ensure_utility_bitmaps(&mut self) {
+        if !self.utility_bitmaps.is_empty() {
+            return;
+        }
+        for (id, kind) in [
+            (0u8, MacUtilityIcon::StartMenu),
+            (1u8, MacUtilityIcon::TaskView),
+            (2u8, MacUtilityIcon::Downloads),
+            (3u8, MacUtilityIcon::RecycleBinEmpty),
+            (4u8, MacUtilityIcon::RecycleBinFull),
+        ] {
+            let pbgra = render_utility_icon_128(kind);
+            if let Some(bmp) = self.create_pbgra_bitmap(ICON_PX, ICON_PX, &pbgra) {
+                self.utility_bitmaps.insert(id, bmp);
+            }
+        }
+    }
+
+    unsafe fn ensure_icon_bitmap(&mut self, icon: &DockIconPixels) {
+        if self.icon_bitmaps.contains_key(&icon.id) {
+            return;
+        }
+        if let Some(bmp) = self.create_pbgra_bitmap(icon.width, icon.height, &icon.bgra_premultiplied) {
             self.icon_bitmaps.insert(icon.id, bmp);
+        }
+    }
+
+    unsafe fn draw_utility_bitmap(&self, id: u8, l: f32, t: f32, r: f32, b: f32, scale: f32, alpha: f32) {
+        self.draw_tile_bg(l, t, r, b, 10.5, scale);
+        if let Some(bmp) = self.utility_bitmaps.get(&id) {
+            let inset = 1.6;
+            let dest = D2D_RECT_F {
+                left: (l + inset) * scale,
+                top: (t + inset) * scale,
+                right: (r - inset) * scale,
+                bottom: (b - inset) * scale,
+            };
+            self.rt.DrawBitmap(
+                bmp,
+                Some(&dest),
+                alpha,
+                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                None,
+            );
         }
     }
 
@@ -358,148 +403,17 @@ impl DockRenderer {
         let (l, t, r, b) = slot.rect;
         match slot.action {
             DockAction::StartMenu => {
-                self.draw_tile_bg(l, t, r, b, 9.0, scale);
-                let cx = (l + r) * 0.5 * scale;
-                let cy = (t + b) * 0.5 * scale;
-                let s = 5.2 * scale;
-                let g = 1.6 * scale;
-                for (dx, dy) in [(-s - g * 0.5, -s - g * 0.5), (g * 0.5, -s - g * 0.5), (-s - g * 0.5, g * 0.5), (g * 0.5, g * 0.5)] {
-                    let sq = D2D1_ROUNDED_RECT {
-                        rect: D2D_RECT_F {
-                            left: cx + dx,
-                            top: cy + dy,
-                            right: cx + dx + s,
-                            bottom: cy + dy + s,
-                        },
-                        radiusX: 1.5 * scale,
-                        radiusY: 1.5 * scale,
-                    };
-                    self.rt.FillRoundedRectangle(&sq, &self.white_brush);
-                }
+                self.draw_utility_bitmap(0, l, t, r, b, scale, alpha);
             }
             DockAction::TaskView => {
-                self.draw_tile_bg(l, t, r, b, 9.0, scale);
-                let cx = (l + r) * 0.5 * scale;
-                let cy = (t + b) * 0.5 * scale;
-                let back = D2D1_ROUNDED_RECT {
-                    rect: D2D_RECT_F {
-                        left: cx - 7.0 * scale,
-                        top: cy - 5.5 * scale,
-                        right: cx + 2.5 * scale,
-                        bottom: cy + 2.5 * scale,
-                    },
-                    radiusX: 1.8 * scale,
-                    radiusY: 1.8 * scale,
-                };
-                self.rt
-                    .DrawRoundedRectangle(&back, &self.muted_brush, 1.4 * scale, None);
-                let front = D2D1_ROUNDED_RECT {
-                    rect: D2D_RECT_F {
-                        left: cx - 2.0 * scale,
-                        top: cy - 2.0 * scale,
-                        right: cx + 7.5 * scale,
-                        bottom: cy + 6.0 * scale,
-                    },
-                    radiusX: 1.8 * scale,
-                    radiusY: 1.8 * scale,
-                };
-                self.rt.FillRoundedRectangle(&front, &self.tile_brush);
-                self.rt
-                    .DrawRoundedRectangle(&front, &self.white_brush, 1.5 * scale, None);
+                self.draw_utility_bitmap(1, l, t, r, b, scale, alpha);
             }
             DockAction::Downloads => {
-                self.draw_tile_bg(l, t, r, b, 10.5, scale);
-                let cx = (l + r) * 0.5 * scale;
-                let cy = (t + b) * 0.5 * scale;
-                // Folder card silhouette + crisp download arrow.
-                let tab = D2D1_ROUNDED_RECT {
-                    rect: D2D_RECT_F {
-                        left: cx - 8.5 * scale,
-                        top: cy - 8.0 * scale,
-                        right: cx - 1.5 * scale,
-                        bottom: cy - 4.0 * scale,
-                    },
-                    radiusX: 2.0 * scale,
-                    radiusY: 2.0 * scale,
-                };
-                self.rt.FillRoundedRectangle(&tab, &self.separator_brush);
-                let folder = D2D1_ROUNDED_RECT {
-                    rect: D2D_RECT_F {
-                        left: cx - 9.0 * scale,
-                        top: cy - 5.5 * scale,
-                        right: cx + 9.0 * scale,
-                        bottom: cy + 8.0 * scale,
-                    },
-                    radiusX: 3.0 * scale,
-                    radiusY: 3.0 * scale,
-                };
-                self.rt
-                    .DrawRoundedRectangle(&folder, &self.muted_brush, 1.2 * scale, None);
-                let stem = D2D_RECT_F {
-                    left: cx - 1.1 * scale,
-                    top: cy - 3.0 * scale,
-                    right: cx + 1.1 * scale,
-                    bottom: cy + 2.5 * scale,
-                };
-                self.rt.FillRectangle(&stem, &self.white_brush);
-                let _ = self.fill_triangle(
-                    D2D_POINT_2F { x: cx - 4.2 * scale, y: cy + 1.5 * scale },
-                    D2D_POINT_2F { x: cx + 4.2 * scale, y: cy + 1.5 * scale },
-                    D2D_POINT_2F { x: cx, y: cy + 5.8 * scale },
-                    &self.white_brush,
-                );
+                self.draw_utility_bitmap(2, l, t, r, b, scale, alpha);
             }
             DockAction::RecycleBin => {
-                self.draw_tile_bg(l, t, r, b, 10.5, scale);
-                let cx = (l + r) * 0.5 * scale;
-                let cy = (t + b) * 0.5 * scale;
-                let handle = D2D_RECT_F {
-                    left: cx - 2.2 * scale,
-                    top: cy - 8.2 * scale,
-                    right: cx + 2.2 * scale,
-                    bottom: cy - 6.8 * scale,
-                };
-                self.rt.FillRectangle(&handle, &self.muted_brush);
-                let lid = D2D1_ROUNDED_RECT {
-                    rect: D2D_RECT_F {
-                        left: cx - 7.0 * scale,
-                        top: cy - 6.6 * scale,
-                        right: cx + 7.0 * scale,
-                        bottom: cy - 4.6 * scale,
-                    },
-                    radiusX: 1.0 * scale,
-                    radiusY: 1.0 * scale,
-                };
-                self.rt.FillRoundedRectangle(&lid, &self.white_brush);
-                let body = D2D1_ROUNDED_RECT {
-                    rect: D2D_RECT_F {
-                        left: cx - 5.6 * scale,
-                        top: cy - 3.6 * scale,
-                        right: cx + 5.6 * scale,
-                        bottom: cy + 8.0 * scale,
-                    },
-                    radiusX: 2.0 * scale,
-                    radiusY: 2.0 * scale,
-                };
-                if slot.recycle_full {
-                    self.rt.FillRoundedRectangle(&body, &self.white_brush);
-                } else {
-                    self.rt
-                        .DrawRoundedRectangle(&body, &self.white_brush, 1.4 * scale, None);
-                }
-                for rx in [-2.4, 0.0, 2.4] {
-                    let rib_brush = if slot.recycle_full {
-                        &self.tile_brush
-                    } else {
-                        &self.muted_brush
-                    };
-                    let _ = self.stroke_line(
-                        D2D_POINT_2F { x: cx + rx * scale, y: cy - 1.2 * scale },
-                        D2D_POINT_2F { x: cx + rx * scale, y: cy + 5.6 * scale },
-                        1.1 * scale,
-                        rib_brush,
-                    );
-                }
+                let id = if slot.recycle_full { 4 } else { 3 };
+                self.draw_utility_bitmap(id, l, t, r, b, scale, alpha);
             }
             DockAction::HiddenTray => {
                 if status.tray_peek_active {
@@ -655,7 +569,7 @@ impl DockRenderer {
                     .as_ref()
                     .and_then(|ic| self.icon_bitmaps.get(&ic.id))
                 {
-                    let inset = 3.2 * ((r - l) / 38.0).max(0.85);
+                    let inset = 2.6 * ((r - l) / 38.0).max(0.85);
                     let dest = D2D_RECT_F {
                         left: (l + inset) * scale,
                         top: (t + inset) * scale,

@@ -75,12 +75,16 @@ impl DockAnimState {
             bounces: HashMap::new(),
             visual_pos: HashMap::new(),
             active_drag: None,
-            auto_hide: false,
+            auto_hide: true,
             reveal_t: 1.0,
             last_tick_at: now,
             last_dt: 1.0 / 60.0,
             sliding_active: false,
         }
+    }
+
+    pub fn has_bounces(&self) -> bool {
+        !self.bounces.is_empty()
     }
 
     pub fn trigger_bounce(&mut self, key: &str, now: Instant) {
@@ -105,11 +109,7 @@ impl DockAnimState {
         }
     }
 
-    pub fn step(
-        &mut self,
-        now: Instant,
-        pointer_near_bottom_or_dock: bool,
-    ) -> (bool, bool, bool) {
+    pub fn step(&mut self, now: Instant, should_reveal: bool) -> (bool, bool, bool) {
         let dt = now
             .saturating_duration_since(self.last_tick_at)
             .as_secs_f32()
@@ -121,12 +121,12 @@ impl DockAnimState {
             .retain(|_, started| now.saturating_duration_since(*started) < BOUNCE_DURATION);
         let bouncing = !self.bounces.is_empty();
 
-        let target_reveal = if !self.auto_hide || pointer_near_bottom_or_dock {
+        let target_reveal = if !self.auto_hide || should_reveal {
             1.0
         } else {
             0.0
         };
-        let rate = 1.0 - (-16.0 * dt).exp();
+        let rate = 1.0 - (-18.0 * dt).exp();
         let next = self.reveal_t + (target_reveal - self.reveal_t) * rate;
         let snapped = if (target_reveal - next).abs() < 0.002 {
             target_reveal
@@ -534,6 +534,10 @@ pub fn build_dock_layout(
     }
 }
 
+pub fn should_reveal_dock(auto_hide: bool, has_visible_app: bool, hover_or_held: bool) -> bool {
+    !auto_hide || !has_visible_app || hover_or_held
+}
+
 pub fn hit_test_dock(layout: &DockLayout, x_dip: f32, y_dip: f32) -> Option<DockAction> {
     layout.slots.iter().find_map(|s| {
         let (l, t, r, b) = s.rect;
@@ -688,5 +692,13 @@ mod tests {
             layout.status_date_rect.2,
             layout.pill_rect.2
         );
+    }
+
+    #[test]
+    fn smart_reveal_shows_on_desktop_home_and_hides_over_apps_unless_hovered() {
+        assert!(should_reveal_dock(true, false, false));
+        assert!(!should_reveal_dock(true, true, false));
+        assert!(should_reveal_dock(true, true, true));
+        assert!(should_reveal_dock(false, true, false));
     }
 }

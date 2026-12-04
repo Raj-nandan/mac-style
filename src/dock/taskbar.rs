@@ -1,20 +1,28 @@
+use std::ffi::c_void;
 use std::fs;
+use std::mem::size_of;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use windows::core::w;
-use windows::Win32::Foundation::{BOOL, HWND};
+use windows::Win32::Foundation::{BOOL, HWND, POINT, RECT};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTOPRIMARY,
+};
 use windows::Win32::System::Console::SetConsoleCtrlHandler;
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowExW, FindWindowW, GetClassNameW, GetForegroundWindow, IsWindowVisible, SetWindowPos,
-    ShowWindow, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SWP_SHOWWINDOW, SW_HIDE, SW_SHOW,
+    ShowWindow, SystemParametersInfoW, SPIF_SENDCHANGE, SPI_GETWORKAREA, SPI_SETWORKAREA,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    SW_HIDE, SW_SHOW,
 };
 
 use crate::dock::apps::trigger_tray_overflow_shortcut;
 
 static TASKBAR_HIDDEN_BY_US: AtomicBool = AtomicBool::new(false);
+static SAVED_WORK_AREA: Mutex<Option<RECT>> = Mutex::new(None);
 
 /// Ensures the Windows taskbar is restored on startup recovery, panic, or drop.
 pub struct TaskbarGuard {
@@ -114,21 +122,121 @@ impl Drop for TaskbarGuard {
 }
 
 pub fn hide_taskbar() {
+    let orig_work = {
+        let mut guard = SAVED_WORK_AREA.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(rc) = *guard {
+            Some(rc)
+        } else {
+            let current = query_work_area();
+            *guard = current;
+            current
+        }
+    };
+
     set_taskbar_visibility(false);
+    if let Some(mon_rc) = query_primary_monitor_rect() {
+        let _ = set_work_area(mon_rc);
+    }
     TASKBAR_HIDDEN_BY_US.store(true, Ordering::SeqCst);
     if let Some(lock_path) = lock_file_path() {
         if let Some(parent) = lock_path.parent() {
             let _ = fs::create_dir_all(parent);
         }
-        let _ = fs::write(lock_path, b"hidden");
+        let payload = orig_work
+            .map(encode_work_lock)
+            .unwrap_or_else(|| "hidden".to_string());
+        let _ = fs::write(lock_path, payload);
     }
 }
 
 pub fn restore_taskbar() {
+    let saved_work = SAVED_WORK_AREA
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+        .or_else(|| {
+            lock_file_path()
+                .and_then(|p| fs::read_to_string(p).ok())
+                .and_then(|s| parse_work_lock(&s))
+        });
+
     set_taskbar_visibility(true);
+    if let Some(orig) = saved_work {
+        let _ = set_work_area(orig);
+    }
     TASKBAR_HIDDEN_BY_US.store(false, Ordering::SeqCst);
     if let Some(lock_path) = lock_file_path() {
         let _ = fs::remove_file(lock_path);
+    }
+}
+
+fn encode_work_lock(rc: RECT) -> String {
+    format!("work:{},{},{},{}", rc.left, rc.top, rc.right, rc.bottom)
+}
+
+fn parse_work_lock(contents: &str) -> Option<RECT> {
+    let rest = contents.trim().strip_prefix("work:")?;
+    let mut parts = rest.split(',');
+    let left = parts.next()?.parse::<i32>().ok()?;
+    let top = parts.next()?.parse::<i32>().ok()?;
+    let right = parts.next()?.parse::<i32>().ok()?;
+    let bottom = parts.next()?.parse::<i32>().ok()?;
+    if parts.next().is_some() || right <= left || bottom <= top {
+        return None;
+    }
+    Some(RECT {
+        left,
+        top,
+        right,
+        bottom,
+    })
+}
+
+fn query_work_area() -> Option<RECT> {
+    let mut rc = RECT::default();
+    unsafe {
+        if SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            Some(&mut rc as *mut RECT as *mut c_void),
+            Default::default(),
+        )
+        .is_ok()
+            && rc.right > rc.left
+            && rc.bottom > rc.top
+        {
+            Some(rc)
+        } else {
+            None
+        }
+    }
+}
+
+fn set_work_area(rc: RECT) -> bool {
+    let mut target = rc;
+    unsafe {
+        SystemParametersInfoW(
+            SPI_SETWORKAREA,
+            0,
+            Some(&mut target as *mut RECT as *mut c_void),
+            SPIF_SENDCHANGE,
+        )
+        .is_ok()
+    }
+}
+
+fn query_primary_monitor_rect() -> Option<RECT> {
+    unsafe {
+        let mon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(mon, &mut info).as_bool() {
+            Some(info.rcMonitor)
+        } else {
+            None
+        }
     }
 }
 
@@ -183,6 +291,11 @@ fn ensure_taskbar_hidden() {
                 let _ = ShowWindow(found, SW_HIDE);
             }
             secondary = found;
+        }
+    }
+    if let (Some(work), Some(mon)) = (query_work_area(), query_primary_monitor_rect()) {
+        if work.bottom < mon.bottom {
+            let _ = set_work_area(mon);
         }
     }
 }
@@ -252,4 +365,27 @@ fn lock_file_path() -> Option<PathBuf> {
             .join("MacStyle")
             .join("taskbar_hidden.lock"),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{encode_work_lock, parse_work_lock};
+    use windows::Win32::Foundation::RECT;
+
+    #[test]
+    fn encodes_and_parses_work_area_lock() {
+        let rc = RECT {
+            left: 0,
+            top: 0,
+            right: 1366,
+            bottom: 720,
+        };
+        let encoded = encode_work_lock(rc);
+        let parsed = parse_work_lock(&encoded).unwrap();
+        assert_eq!(
+            (parsed.left, parsed.top, parsed.right, parsed.bottom),
+            (0, 0, 1366, 720)
+        );
+        assert!(parse_work_lock("hidden").is_none());
+    }
 }

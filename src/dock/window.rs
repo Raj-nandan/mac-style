@@ -31,8 +31,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::dock::apps::{self as dock_apps, DockActivateOutcome, DockApps};
 use crate::dock::layout::{
-    build_dock_layout, hit_test_dock, DockAction, DockAnimState, DockLayout,
-    DOCK_BOTTOM_MARGIN_DIP, DOCK_MAX_WIDTH_DIP, DOCK_TOTAL_HEIGHT_DIP,
+    build_dock_layout, hit_test_dock, should_reveal_dock, DockAction, DockAnimState, DockLayout,
+    DOCK_BOTTOM_MARGIN_DIP, DOCK_MAX_WIDTH_DIP, DOCK_PILL_HEIGHT_DIP, DOCK_TOTAL_HEIGHT_DIP,
 };
 use crate::dock::renderer::{DockRenderer, DockStatusData};
 use crate::dock::taskbar::{restore_taskbar, TaskbarGuard};
@@ -147,6 +147,8 @@ struct DockWindow {
     last_tray_peek: bool,
     drag: Option<DragState>,
     menu_target: Option<ContextMenuTarget>,
+    menu_open: bool,
+    hover_grace_until: Option<Instant>,
     genie_enabled: bool,
     genie_overlay: Option<GenieOverlay>,
     snapshot_cache: WindowSnapshotCache,
@@ -192,7 +194,8 @@ impl DockWindow {
     }
 
     fn sync_visibility(&mut self) {
-        let should_show = self.user_visible && !self.hidden_for_fullscreen;
+        let should_show =
+            self.user_visible && !self.hidden_for_fullscreen && self.anim.reveal_t > 0.01;
         if should_show != self.currently_shown {
             self.currently_shown = should_show;
             unsafe {
@@ -230,19 +233,36 @@ impl DockWindow {
         let x_dip = (cursor.x - self.placement.origin.x) as f32 / scale;
         let y_dip = (cursor.y - self.placement.origin.y) as f32 / scale;
 
-        let in_window_x = x_dip >= 0.0 && x_dip <= self.placement.width_dip;
-        let near_bottom_edge = cursor.y >= self.monitor.rc.bottom - (6.0 * scale).round() as i32
-            && cursor.x >= self.monitor.rc.left
-            && cursor.x <= self.monitor.rc.right;
+        let hot_edge_px = (5.0 * scale).round().max(4.0) as i32;
+        let in_monitor_x = cursor.x >= self.monitor.rc.left && cursor.x <= self.monitor.rc.right;
+        let near_bottom_edge =
+            in_monitor_x && cursor.y >= self.monitor.rc.bottom - hot_edge_px;
 
-        let (pl, pt, pr, pb) = self.layout.pill_rect;
-        let in_pill = x_dip >= (pl - 10.0) && x_dip <= (pr + 10.0) && y_dip >= (pt - 14.0) && y_dip <= (pb + 8.0);
-        let active_hover = if in_window_x && in_pill && self.anim.reveal_t > 0.25 {
-            Some((x_dip, y_dip))
-        } else {
-            None
-        };
+        let (pl, pt, pr, _pb) = self.layout.pill_rect;
+        let in_window_x = x_dip >= 0.0 && x_dip <= self.placement.width_dip;
+        let in_pill = self.anim.reveal_t > 0.25
+            && in_monitor_x
+            && in_window_x
+            && x_dip >= (pl - 12.0)
+            && x_dip <= (pr + 12.0)
+            && y_dip >= (pt - 16.0)
+            && cursor.y <= self.monitor.rc.bottom;
+
+        let active_hover = if in_pill { Some((x_dip, y_dip)) } else { None };
         (active_hover, near_bottom_edge || in_pill)
+    }
+
+    fn render_origin_for_reveal(&self) -> POINT {
+        if self.anim.reveal_t >= 0.999 {
+            return self.placement.origin;
+        }
+        let scale = (self.placement.dpi as f32 / 96.0).max(1.0);
+        let slide_dip = DOCK_PILL_HEIGHT_DIP + DOCK_BOTTOM_MARGIN_DIP + 8.0;
+        let offset_px = ((1.0 - self.anim.reveal_t) * slide_dip * scale).round() as i32;
+        POINT {
+            x: self.placement.origin.x,
+            y: self.placement.origin.y + offset_px,
+        }
     }
 
     fn tick(&mut self) {
@@ -267,8 +287,9 @@ impl DockWindow {
             self.hidden_for_fullscreen = ctx.fullscreen_covering_monitor;
             self.dirty = true;
         }
-        self.sync_visibility();
-        if !self.currently_shown {
+
+        if !self.user_visible || self.hidden_for_fullscreen {
+            self.sync_visibility();
             return;
         }
 
@@ -282,11 +303,51 @@ impl DockWindow {
             }
         }
 
-        if genie_active {
+        let (hover_dip, pointer_near) = self.cursor_hover_and_edge();
+        if pointer_near {
+            self.hover_grace_until = Some(now + Duration::from_millis(260));
+        } else if self
+            .hover_grace_until
+            .map(|until| now >= until)
+            .unwrap_or(false)
+        {
+            self.hover_grace_until = None;
+        }
+
+        let tray_open = self
+            .tray_popup
+            .as_ref()
+            .map(|p| p.is_visible())
+            .unwrap_or(false);
+        let held = pointer_near
+            || self.hover_grace_until.map(|u| u > now).unwrap_or(false)
+            || tray_open
+            || self.menu_open
+            || self.drag.is_some()
+            || self.anim.has_bounces()
+            || genie_active;
+        let should_reveal =
+            should_reveal_dock(self.anim.auto_hide, ctx.has_visible_app_window, held);
+
+        let was_visible = self.currently_shown;
+        let (bouncing, reveal_changed, sliding) = self.anim.step(now, should_reveal);
+
+        // Once reveal_t reaches 0, hide HWND so bottom controls of apps underneath stay clickable.
+        if was_visible && self.anim.reveal_t <= 0.01 {
+            self.sync_visibility();
             return;
         }
 
-        let apps_changed = self.apps.poll(now);
+        if genie_active && !reveal_changed && self.currently_shown {
+            self.sync_visibility();
+            return;
+        }
+
+        let apps_changed = if genie_active {
+            false
+        } else {
+            self.apps.poll(now)
+        };
         if apps_changed {
             self.snapshot_cache.prune_closed();
             if let Some(popup) = &self.tray_popup {
@@ -295,7 +356,15 @@ impl DockWindow {
                 }
             }
         }
-        self.poll_foreground_snapshot_cache(now);
+        if !genie_active {
+            self.poll_foreground_snapshot_cache(now);
+        }
+
+        if self.anim.reveal_t <= 0.01 {
+            self.sync_visibility();
+            return;
+        }
+
         let _ = self.volume.poll(now);
         self.brightness.poll(now);
 
@@ -323,16 +392,17 @@ impl DockWindow {
             self.last_tray_peek = tray_active;
         }
 
-        let (hover_dip, pointer_near) = self.cursor_hover_and_edge();
         let hover_changed = hover_dip != self.last_hover_dip;
         if hover_changed {
             self.last_hover_dip = hover_dip;
         }
 
-        let (bouncing, reveal_changed, sliding) = self.anim.step(now, pointer_near);
-        let periodic_refresh = now.saturating_duration_since(self.last_render_at) >= Duration::from_secs(1);
+        let periodic_refresh =
+            now.saturating_duration_since(self.last_render_at) >= Duration::from_secs(1);
+        let becoming_visible = !was_visible && self.anim.reveal_t > 0.01;
 
         if !(self.dirty
+            || becoming_visible
             || apps_changed
             || status_changed
             || hover_changed
@@ -341,6 +411,7 @@ impl DockWindow {
             || sliding
             || (hover_dip.is_some() && periodic_refresh))
         {
+            self.sync_visibility();
             return;
         }
 
@@ -369,9 +440,10 @@ impl DockWindow {
             tray_peek_active: self.is_tray_active(),
         };
 
+        let render_origin = self.render_origin_for_reveal();
         let _ = self.renderer.render_and_present(
             self.hwnd,
-            self.placement.origin,
+            render_origin,
             self.placement.width,
             self.placement.height,
             self.placement.dpi,
@@ -379,6 +451,7 @@ impl DockWindow {
             &self.layout,
             &status,
         );
+        self.sync_visibility();
     }
 
     fn execute_action(&mut self, action: DockAction) {
@@ -730,6 +803,7 @@ impl DockWindow {
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
             let _ = SetForegroundWindow(self.hwnd);
+            self.menu_open = true;
             let _ = TrackPopupMenu(
                 menu,
                 TPM_LEFTALIGN | TPM_BOTTOMALIGN,
@@ -739,6 +813,7 @@ impl DockWindow {
                 self.hwnd,
                 None,
             );
+            self.menu_open = false;
             let _ = PostMessageW(self.hwnd, WM_NULL, WPARAM(0), LPARAM(0));
             let _ = DestroyMenu(menu);
         }
@@ -876,7 +951,7 @@ impl DockWindow {
 
     fn dock_slot_screen_rect_for_hwnd(&self, target_hwnd: HWND) -> RECT {
         let scale = (self.placement.dpi as f32 / 96.0).max(1.0);
-        if self.user_visible && !self.hidden_for_fullscreen && self.anim.reveal_t > 0.2 {
+        if self.user_visible && !self.hidden_for_fullscreen {
             if let Some((app_idx, _)) = self
                 .apps
                 .items
@@ -980,23 +1055,26 @@ impl DockWindow {
             self.mute_dwm_transition(hwnd, now);
         }
 
-        unsafe {
+        let did_minimize = unsafe {
             let _ = ShowWindow(hwnd, SW_MINIMIZE);
-        }
+            IsIconic(hwnd).as_bool()
+        };
 
-        if let Some(snap) = snap_opt {
-            if let Some(overlay) = &mut self.genie_overlay {
-                if overlay
-                    .start_animation(
-                        &snap,
-                        target_rect,
-                        GenieDirection::Minimize,
-                        false,
-                        self.monitor.rc,
-                    )
-                    .is_ok()
-                {
-                    self.sync_timer_cadence(true);
+        if did_minimize {
+            if let Some(snap) = snap_opt {
+                if let Some(overlay) = &mut self.genie_overlay {
+                    if overlay
+                        .start_animation(
+                            &snap,
+                            target_rect,
+                            GenieDirection::Minimize,
+                            false,
+                            self.monitor.rc,
+                        )
+                        .is_ok()
+                    {
+                        self.sync_timer_cadence(true);
+                    }
                 }
             }
         }
@@ -1034,9 +1112,18 @@ impl DockWindow {
             }
         }
 
-        unsafe {
+        self.restore_hwnd_or_fallback(hwnd, now);
+    }
+
+    fn restore_hwnd_or_fallback(&mut self, hwnd: HWND, now: Instant) {
+        self.mute_dwm_transition(hwnd, now);
+        let restored = unsafe {
             let _ = ShowWindow(hwnd, SW_RESTORE);
-            let _ = SetForegroundWindow(hwnd);
+            let fg_ok = SetForegroundWindow(hwnd).as_bool();
+            !IsIconic(hwnd).as_bool() && fg_ok
+        };
+        if !restored && unsafe { IsIconic(hwnd).as_bool() } {
+            let _ = self.apps.fallback_reopen_for_hwnd(hwnd);
         }
     }
 
@@ -1109,14 +1196,8 @@ impl DockWindow {
     fn finish_genie_animation(&mut self, done: CompletedGenieAnim, now: Instant) {
         let hwnd = HWND(done.hwnd_raw as *mut c_void);
         if done.deferred_restore {
-            unsafe {
-                if IsWindow(hwnd).as_bool() {
-                    self.mute_dwm_transition(hwnd, now);
-                    if IsIconic(hwnd).as_bool() {
-                        let _ = ShowWindow(hwnd, SW_RESTORE);
-                    }
-                    let _ = SetForegroundWindow(hwnd);
-                }
+            if unsafe { IsWindow(hwnd).as_bool() } {
+                self.restore_hwnd_or_fallback(hwnd, now);
             }
         }
     }
@@ -1229,6 +1310,8 @@ pub fn create_and_show_dock(notch_hwnd: HWND) -> Result<HWND> {
             last_tray_peek: false,
             drag: None,
             menu_target: None,
+            menu_open: false,
+            hover_grace_until: None,
             genie_enabled: true,
             genie_overlay: GenieOverlay::new(hwnd, monitor.rc).ok(),
             snapshot_cache: WindowSnapshotCache::new(),

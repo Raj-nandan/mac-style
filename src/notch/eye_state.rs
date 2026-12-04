@@ -459,7 +459,7 @@ mod tests {
             work_mode: WorkMode::Coding,
             input_idle_ms: 200,
             recent_input: true,
-            fullscreen_covering_monitor: false,
+            ..ContextSnapshot::default()
         };
         let mut t = t0 + Duration::from_millis(16);
         let mut last = EyePose::default();

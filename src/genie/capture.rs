@@ -6,13 +6,14 @@ use std::ptr;
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC, SelectObject,
-    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ,
+    BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC,
+    SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ,
+    SRCCOPY,
 };
 use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetWindowPlacement, GetWindowRect, IsIconic, IsWindow, IsWindowVisible, PW_RENDERFULLCONTENT,
-    WINDOWPLACEMENT,
+    GetForegroundWindow, GetWindowPlacement, GetWindowRect, IsIconic, IsWindow, IsWindowVisible,
+    PW_RENDERFULLCONTENT, WINDOWPLACEMENT,
 };
 
 const MAX_CACHED_SNAPSHOTS: usize = 6;
@@ -193,16 +194,46 @@ pub fn capture_window_snapshot(hwnd: HWND) -> Option<WindowSnapshot> {
     let (crop_x, crop_y, crop_w, crop_h) = compute_visible_crop(win_rect, visible_rect, raw_w, raw_h);
     let surface = unsafe { OwnedMemSurface::new(raw_w as i32, raw_h as i32)? };
 
-    let ok = unsafe {
+    let pw_ok = unsafe {
         PrintWindow(hwnd, surface.hdc, PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT)).as_bool()
     };
-    if !ok {
+    let mut from_screen = false;
+    let mut captured_ok = pw_ok && has_any_nonzero_pixel(unsafe { surface.slice() });
+
+    // UIPI blocks PrintWindow on elevated apps (e.g. Task Manager). When in foreground, capture
+    // the composited desktop region directly via BitBlt so Genie animations still have crisp frames.
+    if !captured_ok && unsafe { GetForegroundWindow() } == hwnd {
+        unsafe {
+            let screen_dc = GetDC(None);
+            if !screen_dc.is_invalid() {
+                if BitBlt(
+                    surface.hdc,
+                    crop_x as i32,
+                    crop_y as i32,
+                    crop_w as i32,
+                    crop_h as i32,
+                    screen_dc,
+                    visible_rect.left,
+                    visible_rect.top,
+                    SRCCOPY,
+                )
+                .is_ok()
+                {
+                    captured_ok = true;
+                    from_screen = true;
+                }
+                let _ = ReleaseDC(None, screen_dc);
+            }
+        }
+    }
+
+    if !captured_ok {
         return None;
     }
 
     let src = unsafe { surface.slice() };
     let (tex_w, tex_h, pixels_bgra) =
-        crop_and_normalize_bgra(src, raw_w, crop_x, crop_y, crop_w, crop_h);
+        crop_and_normalize_bgra(src, raw_w, crop_x, crop_y, crop_w, crop_h, from_screen);
 
     if tex_w == 0 || tex_h == 0 {
         return None;
@@ -235,6 +266,12 @@ fn compute_visible_crop(
     (crop_x, crop_y, crop_w, crop_h)
 }
 
+fn has_any_nonzero_pixel(bgra: &[u8]) -> bool {
+    bgra.chunks_exact(4)
+        .step_by(17)
+        .any(|p| (p[0] | p[1] | p[2] | p[3]) != 0)
+}
+
 /// Crops to visible window bounds, downscales if wider/taller than `MAX_CAPTURE_DIM_PX`,
 /// and repairs GDI-painted zero-alpha pixels so premultiplied rendering never turns opaque chrome invisible.
 fn crop_and_normalize_bgra(
@@ -244,6 +281,7 @@ fn crop_and_normalize_bgra(
     crop_y: u32,
     crop_w: u32,
     crop_h: u32,
+    force_all_opaque: bool,
 ) -> (u32, u32, Vec<u8>) {
     let max_side = crop_w.max(crop_h).max(1);
     let (out_w, out_h) = if max_side > MAX_CAPTURE_DIM_PX {
@@ -260,10 +298,11 @@ fn crop_and_normalize_bgra(
     let cx = crop_x + crop_w / 2;
     let cy = crop_y + crop_h / 2;
     let center_idx = ((cy * src_stride_px + cx) as usize) * 4;
-    let force_opaque_interior = src
-        .get(center_idx + 3)
-        .map(|&a| a == 0)
-        .unwrap_or(false);
+    let force_opaque_interior = force_all_opaque
+        || src
+            .get(center_idx + 3)
+            .map(|&a| a == 0)
+            .unwrap_or(false);
 
     let mut out = vec![0u8; (out_w * out_h * 4) as usize];
     let sx_lut: Vec<usize> = (0..out_w)
@@ -279,7 +318,7 @@ fn crop_and_normalize_bgra(
             let b = src[si];
             let g = src[si + 1];
             let r = src[si + 2];
-            let mut a = src[si + 3];
+            let mut a = if force_all_opaque { 255 } else { src[si + 3] };
 
             if a == 0 && (force_opaque_interior || (b | g | r) != 0) {
                 a = 255;
@@ -397,7 +436,7 @@ mod tests {
             40, 80, 120, 255, // opaque center
             10, 20, 30, 0,    // GDI non-black pixel with zero alpha
         ];
-        let (w, h, out) = crop_and_normalize_bgra(&src, 3, 0, 0, 3, 1);
+        let (w, h, out) = crop_and_normalize_bgra(&src, 3, 0, 0, 3, 1, false);
         assert_eq!((w, h), (3, 1));
         assert_eq!(out[3], 0);
         assert_eq!(out[7], 255);
