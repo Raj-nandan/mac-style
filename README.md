@@ -6,7 +6,7 @@ Pure-Rust Windows desktop companion built directly on native Windows APIs (`wind
 - A Mac-style **Dock** replacing the Windows taskbar (hover magnification, app pinning, UWP/desktop app icon extraction, Wi-Fi & Bluetooth flyouts, Volume & Brightness scroll controls, Show Hidden Icons popup, taskbar safety recovery)
 - GPU-accelerated **Genie Effect** window minimize and restore animations
 
-![Mac Style Notch and Dock](assets/screenshot.jpg)
+![Mac Style Notch and Dock](assets/img.png)
 
 ## Download & Run (Windows 10 / 11 64-bit)
 

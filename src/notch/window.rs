@@ -503,7 +503,7 @@ pub(crate) fn query_battery_info() -> (Option<u8>, bool, String) {
     if !ok {
         return (None, false, "--".into());
     }
-    let charging = sps.ACLineStatus == 1;
+    let charging = sps.ACLineStatus == 1 || (sps.BatteryFlag & 8) != 0;
     if sps.BatteryLifePercent <= 100 {
         (Some(sps.BatteryLifePercent), charging, format!("{}%", sps.BatteryLifePercent))
     } else {

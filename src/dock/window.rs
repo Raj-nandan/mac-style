@@ -142,6 +142,7 @@ struct DockWindow {
     last_date: String,
     last_battery: String,
     last_battery_pct: Option<u8>,
+    last_battery_charging: bool,
     last_volume: String,
     last_brightness: String,
     last_tray_peek: bool,
@@ -370,7 +371,7 @@ impl DockWindow {
 
         let clock = query_local_clock_12h();
         let date = query_local_date_short();
-        let (battery_pct, _, battery) = query_battery_info();
+        let (battery_pct, battery_charging, battery) = query_battery_info();
         let volume = self.volume.current_label();
         let brightness = self.brightness.current_label();
         let tray_active = self.is_tray_active();
@@ -378,6 +379,7 @@ impl DockWindow {
             || date != self.last_date
             || battery != self.last_battery
             || battery_pct != self.last_battery_pct
+            || battery_charging != self.last_battery_charging
             || volume != self.last_volume
             || brightness != self.last_brightness
             || tray_active != self.last_tray_peek;
@@ -387,6 +389,7 @@ impl DockWindow {
             self.last_date = date;
             self.last_battery = battery;
             self.last_battery_pct = battery_pct;
+            self.last_battery_charging = battery_charging;
             self.last_volume = volume;
             self.last_brightness = brightness;
             self.last_tray_peek = tray_active;
@@ -434,6 +437,7 @@ impl DockWindow {
             date_text: &self.last_date,
             battery_text: &self.last_battery,
             battery_percent: self.last_battery_pct,
+            battery_charging: self.last_battery_charging,
             volume_text: &self.last_volume,
             brightness_text: &self.last_brightness,
             network_connected: self.apps.network_connected,
@@ -1280,7 +1284,7 @@ pub fn create_and_show_dock(notch_hwnd: HWND) -> Result<HWND> {
         let last_volume = volume.current_label();
         let brightness = BrightnessMonitor::new(now);
         let last_brightness = brightness.current_label();
-        let (last_battery_pct, _, last_battery) = query_battery_info();
+        let (last_battery_pct, last_battery_charging, last_battery) = query_battery_info();
 
         let mut dock = Box::new(DockWindow {
             hwnd,
@@ -1305,6 +1309,7 @@ pub fn create_and_show_dock(notch_hwnd: HWND) -> Result<HWND> {
             last_date: query_local_date_short(),
             last_battery,
             last_battery_pct,
+            last_battery_charging,
             last_volume,
             last_brightness,
             last_tray_peek: false,

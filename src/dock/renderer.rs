@@ -101,6 +101,7 @@ pub struct DockStatusData<'a> {
     pub date_text: &'a str,
     pub battery_text: &'a str,
     pub battery_percent: Option<u8>,
+    pub battery_charging: bool,
     pub volume_text: &'a str,
     pub brightness_text: &'a str,
     pub network_connected: bool,
@@ -119,7 +120,9 @@ pub struct DockRenderer {
     separator_brush: ID2D1SolidColorBrush,
     white_brush: ID2D1SolidColorBrush,
     muted_brush: ID2D1SolidColorBrush,
+    charging_brush: ID2D1SolidColorBrush,
     tooltip_bg_brush: ID2D1SolidColorBrush,
+    outer_shadow_brush: ID2D1SolidColorBrush,
     surface: Option<DibSurface>,
     icon_bitmaps: HashMap<u64, ID2D1Bitmap>,
     utility_bitmaps: HashMap<u8, ID2D1Bitmap>,
@@ -164,13 +167,15 @@ impl DockRenderer {
                 factory,
                 dwrite,
                 round_stroke,
-                capsule_brush: make_brush(1.0, 1.0, 1.0, 0.06)?,
-                rim_brush: make_brush(1.0, 1.0, 1.0, 0.22)?,
-                tile_brush: make_brush(0.14, 0.14, 0.16, 0.72)?,
-                separator_brush: make_brush(1.0, 1.0, 1.0, 0.16)?,
+                capsule_brush: make_brush(1.0, 1.0, 1.0, 0.09)?,
+                rim_brush: make_brush(1.0, 1.0, 1.0, 0.34)?,
+                tile_brush: make_brush(1.0, 1.0, 1.0, 0.11)?,
+                separator_brush: make_brush(1.0, 1.0, 1.0, 0.24)?,
                 white_brush: make_brush(0.97, 0.97, 0.98, 1.0)?,
-                muted_brush: make_brush(0.68, 0.68, 0.72, 1.0)?,
-                tooltip_bg_brush: make_brush(0.06, 0.06, 0.08, 0.94)?,
+                muted_brush: make_brush(0.76, 0.78, 0.84, 1.0)?,
+                charging_brush: make_brush(0.22, 0.85, 0.44, 1.0)?,
+                tooltip_bg_brush: make_brush(0.06, 0.07, 0.10, 0.90)?,
+                outer_shadow_brush: make_brush(0.0, 0.0, 0.0, 0.24)?,
                 rt,
                 surface: None,
                 icon_bitmaps: HashMap::new(),
@@ -230,16 +235,19 @@ impl DockRenderer {
 
             let alpha = reveal_t.clamp(0.0, 1.0);
             if alpha > 0.02 {
-                self.capsule_brush.SetOpacity(0.06 * alpha);
-                self.rim_brush.SetOpacity(0.22 * alpha);
-                self.tile_brush.SetOpacity(0.72 * alpha);
-                self.separator_brush.SetOpacity(0.16 * alpha);
+                self.capsule_brush.SetOpacity(0.09 * alpha);
+                self.rim_brush.SetOpacity(0.34 * alpha);
+                self.tile_brush.SetOpacity(0.11 * alpha);
+                self.separator_brush.SetOpacity(0.24 * alpha);
                 self.white_brush.SetOpacity(alpha);
                 self.muted_brush.SetOpacity(alpha);
-                self.tooltip_bg_brush.SetOpacity(0.94 * alpha);
+                self.charging_brush.SetOpacity(alpha);
+                self.tooltip_bg_brush.SetOpacity(0.90 * alpha);
+                self.outer_shadow_brush.SetOpacity(0.24 * alpha);
 
                 let (pl, pt, pr, pb) = layout.pill_rect;
-                let pill_radius = ((pb - pt) * 0.5) * scale;
+                // Sleek rounded-rectangle dock (18% of height border radius).
+                let pill_radius = ((pb - pt) * 0.18) * scale;
                 let pill = D2D1_ROUNDED_RECT {
                     rect: D2D_RECT_F {
                         left: pl * scale,
@@ -250,14 +258,57 @@ impl DockRenderer {
                     radiusX: pill_radius,
                     radiusY: pill_radius,
                 };
+                // Outer contrast hairline so translucent glass pops over bright or dark backdrops.
+                let outer_ring = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: (pl - 0.6) * scale,
+                        top: (pt - 0.4) * scale,
+                        right: (pr + 0.6) * scale,
+                        bottom: (pb + 0.9) * scale,
+                    },
+                    radiusX: pill_radius + 0.6 * scale,
+                    radiusY: pill_radius + 0.6 * scale,
+                };
+                self.rt
+                    .DrawRoundedRectangle(&outer_ring, &self.outer_shadow_brush, 1.4 * scale, None);
+
                 if let Ok(glass) = self.create_dock_glass_brush(pt * scale, pb * scale, alpha) {
                     self.rt.FillRoundedRectangle(&pill, &glass);
                 }
-                self.rt
-                    .DrawRoundedRectangle(&pill, &self.rim_brush, 1.0 * scale, None);
+                if let Ok(sweep) =
+                    self.create_refraction_sweep_brush(pl * scale, pt * scale, pr * scale, pb * scale, alpha)
+                {
+                    self.rt.FillRoundedRectangle(&pill, &sweep);
+                }
+
+                // Liquid Glass top meniscus highlight band.
+                let sheen_h = (pb - pt) * 0.44;
+                let sheen_rect = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: (pl + 1.4) * scale,
+                        top: (pt + 1.1) * scale,
+                        right: (pr - 1.4) * scale,
+                        bottom: (pt + sheen_h) * scale,
+                    },
+                    radiusX: (pill_radius - 1.4 * scale).max(2.0),
+                    radiusY: (pill_radius - 1.4 * scale).max(2.0),
+                };
+                if let Ok(sheen) =
+                    self.create_liquid_sheen_brush((pt + 1.1) * scale, (pt + sheen_h) * scale, alpha)
+                {
+                    self.rt.FillRoundedRectangle(&sheen_rect, &sheen);
+                }
+
+                if let Ok(fresnel) = self.create_fresnel_rim_brush(pt * scale, pb * scale, alpha) {
+                    self.rt
+                        .DrawRoundedRectangle(&pill, &fresnel, 1.15 * scale, None);
+                } else {
+                    self.rt
+                        .DrawRoundedRectangle(&pill, &self.rim_brush, 1.0 * scale, None);
+                }
 
                 let (cl, ct, cr, cb) = layout.control_capsule_rect;
-                let cap_r = ((cb - ct) * 0.5) * scale;
+                let cap_r = ((cb - ct) * 0.38) * scale;
                 let capsule = D2D1_ROUNDED_RECT {
                     rect: D2D_RECT_F {
                         left: cl * scale,
@@ -373,9 +424,10 @@ impl DockRenderer {
     }
 
     unsafe fn draw_utility_bitmap(&self, id: u8, l: f32, t: f32, r: f32, b: f32, scale: f32, alpha: f32) {
-        self.draw_tile_bg(l, t, r, b, 10.5, scale);
+        let squircle_r = 12.0 * ((r - l) / 46.0).max(0.8);
+        self.draw_tile_bg(l, t, r, b, squircle_r, scale);
         if let Some(bmp) = self.utility_bitmaps.get(&id) {
-            let inset = 1.6;
+            let inset = 1.6 * ((r - l) / 46.0).max(0.85);
             let dest = D2D_RECT_F {
                 left: (l + inset) * scale,
                 top: (t + inset) * scale,
@@ -546,7 +598,7 @@ impl DockRenderer {
             }
             DockAction::Battery => {}
             DockAction::App(_) => {
-                let squircle_r = 10.5 * ((r - l) / 38.0).max(0.8);
+                let squircle_r = 12.0 * ((r - l) / 46.0).max(0.8);
                 if slot.is_dragged {
                     let shadow = D2D1_ROUNDED_RECT {
                         rect: D2D_RECT_F {
@@ -569,7 +621,7 @@ impl DockRenderer {
                     .as_ref()
                     .and_then(|ic| self.icon_bitmaps.get(&ic.id))
                 {
-                    let inset = 2.6 * ((r - l) / 38.0).max(0.85);
+                    let inset = 2.8 * ((r - l) / 46.0).max(0.85);
                     let dest = D2D_RECT_F {
                         left: (l + inset) * scale,
                         top: (t + inset) * scale,
@@ -587,7 +639,7 @@ impl DockRenderer {
                     // Neutral monochrome placeholder emblem when icon is loading or unavailable.
                     let cx = (l + r) * 0.5 * scale;
                     let cy = (t + b) * 0.5 * scale;
-                    let u = ((r - l) / 38.0).max(0.85) * scale;
+                    let u = ((r - l) / 46.0).max(0.85) * scale;
                     let frame = D2D1_ROUNDED_RECT {
                         rect: D2D_RECT_F {
                             left: cx - 7.5 * u,
@@ -693,13 +745,57 @@ impl DockRenderer {
             radiusX: 1.0 * scale,
             radiusY: 1.0 * scale,
         };
-        self.rt.FillRoundedRectangle(&fill, &self.white_brush);
+        let fill_brush = if status.battery_charging {
+            &self.charging_brush
+        } else {
+            &self.white_brush
+        };
+        self.rt.FillRoundedRectangle(&fill, fill_brush);
+
+        if status.battery_charging {
+            // Crisp two-triangle lightning bolt centered over the battery body.
+            let bx = (bl + br - 2.0) * 0.5 * scale;
+            let by = (bt + bb) * 0.5 * scale;
+            let _ = self.fill_triangle(
+                D2D_POINT_2F { x: bx + 1.2 * scale, y: by - 4.4 * scale },
+                D2D_POINT_2F { x: bx - 2.5 * scale, y: by + 0.4 * scale },
+                D2D_POINT_2F { x: bx + 0.5 * scale, y: by + 0.4 * scale },
+                &self.white_brush,
+            );
+            let _ = self.fill_triangle(
+                D2D_POINT_2F { x: bx - 0.5 * scale, y: by - 0.4 * scale },
+                D2D_POINT_2F { x: bx + 2.5 * scale, y: by - 0.4 * scale },
+                D2D_POINT_2F { x: bx - 1.2 * scale, y: by + 4.4 * scale },
+                &self.white_brush,
+            );
+        }
 
         self.draw_text(status.battery_text, &leading_fmt, scaled(layout.status_bat_rect, scale), &self.white_brush);
         self.draw_text(status.clock_text, &primary_fmt, scaled(layout.status_clock_rect, scale), &self.white_brush);
         self.draw_text(status.date_text, &secondary_fmt, scaled(layout.status_date_rect, scale), &self.muted_brush);
 
         Ok(())
+    }
+
+    unsafe fn create_gradient_brush(
+        &self,
+        stops: &[D2D1_GRADIENT_STOP],
+        start: D2D_POINT_2F,
+        end: D2D_POINT_2F,
+    ) -> Result<ID2D1LinearGradientBrush> {
+        let coll = self.rt.CreateGradientStopCollection(
+            stops,
+            D2D1_GAMMA_2_2,
+            D2D1_EXTEND_MODE_CLAMP,
+        )?;
+        self.rt.CreateLinearGradientBrush(
+            &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                startPoint: start,
+                endPoint: end,
+            },
+            None,
+            &coll,
+        )
     }
 
     unsafe fn create_dock_glass_brush(
@@ -712,46 +808,172 @@ impl DockRenderer {
             D2D1_GRADIENT_STOP {
                 position: 0.0,
                 color: D2D1_COLOR_F {
-                    r: 0.16,
-                    g: 0.16,
-                    b: 0.19,
-                    a: 0.56 * alpha,
+                    r: 0.24,
+                    g: 0.30,
+                    b: 0.42,
+                    a: 0.38 * alpha,
                 },
             },
             D2D1_GRADIENT_STOP {
-                position: 0.48,
+                position: 0.35,
+                color: D2D1_COLOR_F {
+                    r: 0.11,
+                    g: 0.14,
+                    b: 0.21,
+                    a: 0.30 * alpha,
+                },
+            },
+            D2D1_GRADIENT_STOP {
+                position: 0.78,
                 color: D2D1_COLOR_F {
                     r: 0.08,
-                    g: 0.08,
-                    b: 0.10,
-                    a: 0.60 * alpha,
+                    g: 0.10,
+                    b: 0.16,
+                    a: 0.33 * alpha,
                 },
             },
             D2D1_GRADIENT_STOP {
                 position: 1.0,
                 color: D2D1_COLOR_F {
-                    r: 0.04,
-                    g: 0.04,
-                    b: 0.06,
-                    a: 0.68 * alpha,
+                    r: 0.20,
+                    g: 0.26,
+                    b: 0.36,
+                    a: 0.40 * alpha,
                 },
             },
         ];
-        let coll = self.rt.CreateGradientStopCollection(
+        self.create_gradient_brush(
             &stops,
-            D2D1_GAMMA_2_2,
-            D2D1_EXTEND_MODE_CLAMP,
-        )?;
-        self.rt.CreateLinearGradientBrush(
-            &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                startPoint: D2D_POINT_2F { x: 0.0, y: top_px },
-                endPoint: D2D_POINT_2F {
-                    x: 0.0,
-                    y: bottom_px,
+            D2D_POINT_2F { x: 0.0, y: top_px },
+            D2D_POINT_2F { x: 0.0, y: bottom_px },
+        )
+    }
+
+    unsafe fn create_refraction_sweep_brush(
+        &self,
+        left_px: f32,
+        top_px: f32,
+        right_px: f32,
+        bottom_px: f32,
+        alpha: f32,
+    ) -> Result<ID2D1LinearGradientBrush> {
+        let stops = [
+            D2D1_GRADIENT_STOP {
+                position: 0.0,
+                color: D2D1_COLOR_F {
+                    r: 0.82,
+                    g: 0.92,
+                    b: 1.0,
+                    a: 0.11 * alpha,
                 },
             },
-            None,
-            &coll,
+            D2D1_GRADIENT_STOP {
+                position: 0.45,
+                color: D2D1_COLOR_F {
+                    r: 1.0,
+                    g: 1.0,
+                    b: 1.0,
+                    a: 0.02 * alpha,
+                },
+            },
+            D2D1_GRADIENT_STOP {
+                position: 1.0,
+                color: D2D1_COLOR_F {
+                    r: 0.78,
+                    g: 0.84,
+                    b: 1.0,
+                    a: 0.09 * alpha,
+                },
+            },
+        ];
+        self.create_gradient_brush(
+            &stops,
+            D2D_POINT_2F { x: left_px, y: top_px },
+            D2D_POINT_2F { x: right_px, y: bottom_px },
+        )
+    }
+
+    unsafe fn create_liquid_sheen_brush(
+        &self,
+        top_px: f32,
+        bottom_px: f32,
+        alpha: f32,
+    ) -> Result<ID2D1LinearGradientBrush> {
+        let stops = [
+            D2D1_GRADIENT_STOP {
+                position: 0.0,
+                color: D2D1_COLOR_F {
+                    r: 1.0,
+                    g: 1.0,
+                    b: 1.0,
+                    a: 0.24 * alpha,
+                },
+            },
+            D2D1_GRADIENT_STOP {
+                position: 0.38,
+                color: D2D1_COLOR_F {
+                    r: 0.88,
+                    g: 0.94,
+                    b: 1.0,
+                    a: 0.08 * alpha,
+                },
+            },
+            D2D1_GRADIENT_STOP {
+                position: 1.0,
+                color: D2D1_COLOR_F {
+                    r: 1.0,
+                    g: 1.0,
+                    b: 1.0,
+                    a: 0.0,
+                },
+            },
+        ];
+        self.create_gradient_brush(
+            &stops,
+            D2D_POINT_2F { x: 0.0, y: top_px },
+            D2D_POINT_2F { x: 0.0, y: bottom_px },
+        )
+    }
+
+    unsafe fn create_fresnel_rim_brush(
+        &self,
+        top_px: f32,
+        bottom_px: f32,
+        alpha: f32,
+    ) -> Result<ID2D1LinearGradientBrush> {
+        let stops = [
+            D2D1_GRADIENT_STOP {
+                position: 0.0,
+                color: D2D1_COLOR_F {
+                    r: 1.0,
+                    g: 1.0,
+                    b: 1.0,
+                    a: 0.72 * alpha,
+                },
+            },
+            D2D1_GRADIENT_STOP {
+                position: 0.42,
+                color: D2D1_COLOR_F {
+                    r: 0.78,
+                    g: 0.88,
+                    b: 1.0,
+                    a: 0.20 * alpha,
+                },
+            },
+            D2D1_GRADIENT_STOP {
+                position: 1.0,
+                color: D2D1_COLOR_F {
+                    r: 0.92,
+                    g: 0.96,
+                    b: 1.0,
+                    a: 0.38 * alpha,
+                },
+            },
+        ];
+        self.create_gradient_brush(
+            &stops,
+            D2D_POINT_2F { x: 0.0, y: top_px },
+            D2D_POINT_2F { x: 0.0, y: bottom_px },
         )
     }
 

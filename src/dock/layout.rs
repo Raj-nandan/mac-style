@@ -3,16 +3,16 @@ use std::time::{Duration, Instant};
 
 use crate::dock::apps::{DockAppItem, DockIconPixels};
 
-pub const DOCK_PILL_HEIGHT_DIP: f32 = 56.0;
-pub const DOCK_TOP_HEADROOM_DIP: f32 = 34.0;
-pub const DOCK_BOTTOM_MARGIN_DIP: f32 = 10.0;
+pub const DOCK_PILL_HEIGHT_DIP: f32 = 66.0;
+pub const DOCK_TOP_HEADROOM_DIP: f32 = 38.0;
+pub const DOCK_BOTTOM_MARGIN_DIP: f32 = 15.0;
 pub const DOCK_TOTAL_HEIGHT_DIP: f32 = DOCK_PILL_HEIGHT_DIP + DOCK_TOP_HEADROOM_DIP;
-pub const DOCK_MAX_WIDTH_DIP: f32 = 1240.0;
+pub const DOCK_MAX_WIDTH_DIP: f32 = 1280.0;
 
-const BASE_ICON_DIP: f32 = 38.0;
-const MAX_ICON_DIP: f32 = 54.0;
+const BASE_ICON_DIP: f32 = 46.0;
+const MAX_ICON_DIP: f32 = 64.0;
 const ICON_GAP_DIP: f32 = 8.0;
-const MAGNIFY_RADIUS_DIP: f32 = 96.0;
+const MAGNIFY_RADIUS_DIP: f32 = 104.0;
 const BOUNCE_DURATION: Duration = Duration::from_millis(650);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -243,12 +243,12 @@ pub fn build_dock_layout(
     // First pass: determine magnified size for each app slot using horizontal distance.
     let mut app_sizes: Vec<f32> = Vec::with_capacity(apps.len());
     let estimated_apps_w: f32 = (apps.len() as f32) * (BASE_ICON_DIP + ICON_GAP_DIP);
-    let left_utility_w = 38.0 + 8.0 + 38.0 + 10.0 + 10.0; // Start + Task View + sep (104)
-    let right_folders_w = 10.0 + 10.0 + 38.0 + 8.0 + 38.0 + 10.0 + 10.0; // sep + Downloads + Bin + sep (124)
+    let left_utility_w = BASE_ICON_DIP + ICON_GAP_DIP + BASE_ICON_DIP + 10.0 + 10.0; // Start + Task View + sep (120)
+    let right_folders_w = 10.0 + 10.0 + BASE_ICON_DIP + ICON_GAP_DIP + BASE_ICON_DIP + 10.0 + 10.0; // sep + Downloads + Bin + sep (140)
     let capsule_w = 10.0 + 24.0 + 24.0 + 24.0 + 36.0 + 36.0 + 4.0 + 56.0 + 10.0; // 224
     let clock_w = 66.0;
     let status_w = capsule_w + 8.0 + clock_w; // Capsule + gap + Clock/Date (298)
-    let right_margin_w = 18.0; // Extra clearance inside 28px rounded right pill cap
+    let right_margin_w = 16.0; // Clean right margin inside 15-20% rounded corner
     let estimated_total =
         (14.0 + left_utility_w + estimated_apps_w + right_folders_w + status_w + right_margin_w)
             .min(window_w_dip - 16.0);
@@ -298,13 +298,14 @@ pub fn build_dock_layout(
     let mut x = pill_left + 14.0;
 
     // 1. Start & Task View squircle buttons.
+    let half_icon = BASE_ICON_DIP * 0.5;
     slots.push(DockSlot {
         key: None,
         rect: (
             x,
-            base_center_y - 19.0,
-            x + 38.0,
-            base_center_y + 19.0,
+            base_center_y - half_icon,
+            x + BASE_ICON_DIP,
+            base_center_y + half_icon,
         ),
         label: "Start".into(),
         action: DockAction::StartMenu,
@@ -314,15 +315,15 @@ pub fn build_dock_layout(
         app_icon: None,
         recycle_full: false,
     });
-    x += 38.0 + 8.0;
+    x += BASE_ICON_DIP + ICON_GAP_DIP;
 
     slots.push(DockSlot {
         key: None,
         rect: (
             x,
-            base_center_y - 19.0,
-            x + 38.0,
-            base_center_y + 19.0,
+            base_center_y - half_icon,
+            x + BASE_ICON_DIP,
+            base_center_y + half_icon,
         ),
         label: "Task View".into(),
         action: DockAction::TaskView,
@@ -332,7 +333,7 @@ pub fn build_dock_layout(
         app_icon: None,
         recycle_full: false,
     });
-    x += 38.0 + 10.0;
+    x += BASE_ICON_DIP + 10.0;
     separators_x.push(x);
     x += 10.0;
 
@@ -372,9 +373,9 @@ pub fn build_dock_layout(
         key: None,
         rect: (
             x,
-            base_center_y - 19.0,
-            x + 38.0,
-            base_center_y + 19.0,
+            base_center_y - half_icon,
+            x + BASE_ICON_DIP,
+            base_center_y + half_icon,
         ),
         label: "Downloads".into(),
         action: DockAction::Downloads,
@@ -384,15 +385,15 @@ pub fn build_dock_layout(
         app_icon: None,
         recycle_full: false,
     });
-    x += 38.0 + 8.0;
+    x += BASE_ICON_DIP + ICON_GAP_DIP;
 
     slots.push(DockSlot {
         key: None,
         rect: (
             x,
-            base_center_y - 19.0,
-            x + 38.0,
-            base_center_y + 19.0,
+            base_center_y - half_icon,
+            x + BASE_ICON_DIP,
+            base_center_y + half_icon,
         ),
         label: if recycle_full {
             "Recycle Bin (Full)".into()
@@ -406,13 +407,14 @@ pub fn build_dock_layout(
         app_icon: None,
         recycle_full,
     });
-    x += 38.0 + 10.0;
+    x += BASE_ICON_DIP + 10.0;
     separators_x.push(x);
     x += 10.0;
 
     // 4. Inner Control Capsule: [ ^  Wi-Fi  BT  Vol  Bright  Battery 100% ]
-    let capsule_top = pill_top + (DOCK_PILL_HEIGHT_DIP - 36.0) * 0.5;
-    let capsule_bottom = capsule_top + 36.0;
+    let capsule_h = 40.0;
+    let capsule_top = pill_top + (DOCK_PILL_HEIGHT_DIP - capsule_h) * 0.5;
+    let capsule_bottom = capsule_top + capsule_h;
     let capsule_left = x;
     x += 10.0;
 
@@ -456,7 +458,7 @@ pub fn build_dock_layout(
     x += 24.0;
 
     let vol_slot_rect = (x, capsule_top + 1.0, x + 36.0, capsule_bottom - 1.0);
-    let status_vol_rect = (x, capsule_top + 18.0, x + 36.0, capsule_bottom - 2.0);
+    let status_vol_rect = (x, capsule_top + 20.0, x + 36.0, capsule_bottom - 2.0);
     slots.push(DockSlot {
         key: None,
         rect: vol_slot_rect,
@@ -471,7 +473,7 @@ pub fn build_dock_layout(
     x += 36.0;
 
     let bright_slot_rect = (x, capsule_top + 1.0, x + 36.0, capsule_bottom - 1.0);
-    let status_bright_rect = (x, capsule_top + 18.0, x + 36.0, capsule_bottom - 2.0);
+    let status_bright_rect = (x, capsule_top + 20.0, x + 36.0, capsule_bottom - 2.0);
     slots.push(DockSlot {
         key: None,
         rect: bright_slot_rect,
@@ -485,8 +487,8 @@ pub fn build_dock_layout(
     });
     x += 36.0 + 4.0;
 
-    let status_bat_icon_rect = (x + 2.0, capsule_top + 12.0, x + 20.0, capsule_top + 24.0);
-    let status_bat_rect = (x + 22.0, capsule_top + 4.0, x + 56.0, capsule_bottom - 4.0);
+    let status_bat_icon_rect = (x + 2.0, capsule_top + 14.0, x + 20.0, capsule_top + 26.0);
+    let status_bat_rect = (x + 22.0, capsule_top + 5.0, x + 56.0, capsule_bottom - 5.0);
     slots.push(DockSlot {
         key: None,
         rect: (x, capsule_top + 2.0, x + 56.0, capsule_bottom - 2.0),
@@ -502,9 +504,10 @@ pub fn build_dock_layout(
     let control_capsule_rect = (capsule_left, capsule_top, x, capsule_bottom);
     x += 8.0;
 
-    // 5. Clock & Date (kept clear of the 28px right pill corner curve).
-    let status_clock_rect = (x, pill_top + 11.0, x + clock_w, pill_top + 28.0);
-    let status_date_rect = (x, pill_top + 28.0, x + clock_w, pill_top + 45.0);
+    // 5. Clock & Date (vertically centered inside taller Dock).
+    let pill_center_y = pill_top + DOCK_PILL_HEIGHT_DIP * 0.5;
+    let status_clock_rect = (x, pill_center_y - 17.0, x + clock_w, pill_center_y + 1.0);
+    let status_date_rect = (x, pill_center_y + 1.0, x + clock_w, pill_center_y + 18.0);
 
     // Tooltip for hovered slot.
     let hovered_tooltip = hover_dip.and_then(|(hx, hy)| {
